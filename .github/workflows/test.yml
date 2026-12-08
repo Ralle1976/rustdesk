@@ -1,0 +1,136 @@
+# Throwaway: PR #17407 Android controller -> Windows host e2e on the APKs of the run in e2e/apk_run.txt.
+name: pr17407-android-test
+on:
+  push:
+    branches: [e2e/pr17407-android]
+    paths: [.github/workflows/test.yml, e2e/**]
+permissions:
+  contents: read
+  actions: read
+env:
+  # pr17407-build run on branch e2e/pr17407-windows: Flutter Windows x64 of 035441a47.
+  HOST_RUN: "48059939324"
+jobs:
+  ctl:
+    name: ctl ${{ matrix.build }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [old, new]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Key pair for the host's credentials
+        run: |
+          mkdir -p "$RUNNER_TEMP/key" ctl-pub
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/key/priv.pem"
+          openssl pkey -in "$RUNNER_TEMP/key/priv.pem" -pubout -out ctl-pub/pub.pem
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ctl-pub-${{ matrix.build }}
+          path: ctl-pub
+          retention-days: 1
+      - name: Download APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(tr -d '[:space:]' < e2e/apk_run.txt)
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n "apk-${{ matrix.build }}" -D apk && ls -l apk
+      - name: Probe DRM devices (for the Ubuntu Wayland/DRM item)
+        continue-on-error: true
+        run: |
+          uname -r
+          ls -l /dev/dri 2>&1 || true
+          sudo modprobe vkms 2>&1 && ls -l /dev/dri 2>&1 || true
+          sudo modprobe -r vkms 2>/dev/null || true
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 4096M
+          disk-size: 6000M
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: bash e2e/android.sh ${{ matrix.build }}
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ctl-out-${{ matrix.build }}
+          path: ${{ runner.temp }}/ctl-out
+          retention-days: 5
+
+  host:
+    name: host ${{ matrix.build }}
+    runs-on: windows-2022
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [old, new]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Download host build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: gh run download "$HOST_RUN" -R "$GITHUB_REPOSITORY" -n flutter-x64-new -D build && ls build | head
+      - name: Install
+        shell: powershell
+        run: .\e2e\host.ps1 -Build ${{ matrix.build }} -Phase setup
+      - name: Controller's public key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $name = "ctl-pub-${{ matrix.build }}"
+          $deadline = (Get-Date).AddMinutes(30)
+          $id = ''
+          while (-not $id -and (Get-Date) -lt $deadline) {
+            $id = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?name=$name" --jq '.artifacts[0].id // empty'
+            if (-not $id) { Start-Sleep 5 }
+          }
+          if (-not $id) { throw "no $name" }
+          gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id/zip" > pub.zip
+          Expand-Archive pub.zip -DestinationPath ctl-pub -Force
+          Get-ChildItem ctl-pub
+      - name: Encrypt credentials
+        shell: powershell
+        run: .\e2e\host.ps1 -Build ${{ matrix.build }} -Phase cred
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: host-cred-${{ matrix.build }}
+          path: cred
+          retention-days: 1
+      - name: Revoke keyboard/mouse in the CM
+        shell: powershell
+        run: .\e2e\host.ps1 -Build ${{ matrix.build }} -Phase revoke
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: host-revoked-${{ matrix.build }}
+          path: revoked
+          if-no-files-found: ignore
+          retention-days: 1
+      - name: Record
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: powershell
+        run: .\e2e\host.ps1 -Build ${{ matrix.build }} -Phase record
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: host-out-${{ matrix.build }}
+          path: ${{ runner.temp }}/host-out
+          retention-days: 5
