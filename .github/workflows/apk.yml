@@ -28,6 +28,8 @@ jobs:
         with:
           ref: ${{ matrix.sha }}
           persist-credentials: false
+          # Gradle runs `cargo metadata` to find rustls-platform-verifier's maven repo.
+          submodules: recursive
       - name: Restore bridge files and the Rust library
         env:
           GH_TOKEN: ${{ github.token }}
@@ -35,6 +37,9 @@ jobs:
           gh run download "$BRIDGE_RUN" -R "$GITHUB_REPOSITORY" -n bridge-artifact -D .
           gh run download "${{ matrix.lib_run }}" -R "$GITHUB_REPOSITORY" -n librustdesk.so.x86_64-linux-android -D lib
           ls -l lib
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.75"
       - name: Install Java 17
         run: sudo apt-get update && sudo apt-get install -y openjdk-17-jdk-headless
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
